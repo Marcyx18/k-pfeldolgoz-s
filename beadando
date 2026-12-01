@@ -1,1 +1,152 @@
+#pip install opencv-python numpy
+import cv2
+import numpy as np
+import os
 
+KEPEK_MAPPA = "levelek"
+EREDMENY_MAPPA = "eredmenyek"
+
+LEVEL_ALSO = np.array([10, 45, 30])
+LEVEL_FELSO = np.array([95, 255, 255])
+
+# a sargas/barnas serulesek szinarnyalata
+SERULES_ALSO = np.array([8, 50, 30])
+SERULES_FELSO = np.array([32, 255, 220])
+
+
+def kep_feldolgozasa(kep_utvonal, mentes_utvonal):
+    img = cv2.imread(kep_utvonal)
+    if img is None:
+        print(f"Hiba: nem sikerult megnyitni a kepet ({kep_utvonal})")
+        return None
+
+    # ha nagy lenne a foto
+    magassag, szelesseg = img.shape[:2]
+    if szelesseg > 1200:
+        arany = 1200.0 / szelesseg
+        img = cv2.resize(img, (1200, int(magassag * arany)))
+
+    # enyhe elmosas (pl. papir texturaja) ellen
+    elmosott = cv2.GaussianBlur(img, (7, 7), 0)
+    hsv = cv2.cvtColor(elmosott, cv2.COLOR_BGR2HSV)
+
+    # hatterbol levelmaszk
+    level_maszk = cv2.inRange(hsv, LEVEL_ALSO, LEVEL_FELSO)
+
+    # lyukak betomese és zajok torlese
+    kernel = np.ones((7, 7), np.uint8)
+    level_maszk = cv2.morphologyEx(level_maszk, cv2.MORPH_CLOSE, kernel)
+    level_maszk = cv2.morphologyEx(level_maszk, cv2.MORPH_OPEN, kernel)
+
+    # csak a level kontur marad
+    konturok, _ = cv2.findContours(level_maszk, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not konturok:
+        print("Nem talalhato level a kepen!")
+        return None
+
+    legnagyobb_kontur = max(konturok, key=cv2.contourArea)
+    tiszta_level_maszk = np.zeros_like(level_maszk)
+    cv2.drawContours(tiszta_level_maszk, [legnagyobb_kontur], -1, 255, thickness=cv2.FILLED)
+
+    # 2. serult terultet keresese
+    serules_maszk = cv2.inRange(hsv, SERULES_ALSO, SERULES_FELSO)
+
+    # ez csak annyi hogy ami levelben van benne csak azzal foglalkozik tobbi nem szamit
+    serules_a_levelen = cv2.bitwise_and(serules_maszk, tiszta_level_maszk)
+
+    # zajok kiszurese maszkrol
+    kis_kernel = np.ones((3, 3), np.uint8)
+    serules_a_levelen = cv2.morphologyEx(serules_a_levelen, cv2.MORPH_OPEN, kis_kernel)
+
+    # szamitas
+    osszes_pixel = cv2.countNonZero(tiszta_level_maszk)
+    serult_pixel = cv2.countNonZero(serules_a_levelen)
+
+    szazalek = (serult_pixel / osszes_pixel) * 100.0 if osszes_pixel > 0 else 0.0
+
+    # eredmeny
+    eredmeny_kep = img.copy()
+    # zold a  level korvonala
+    cv2.drawContours(eredmeny_kep, [legnagyobb_kontur], -1, (0, 255, 0), 2)
+
+    # Piros a serult foltok korvonala
+    serules_konturok, _ = cv2.findContours(serules_a_levelen, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    cv2.drawContours(eredmeny_kep, serules_konturok, -1, (0, 0, 255), 2)
+
+    szoveg = f"Serult felulet: {szazalek:.2f}%"
+    cv2.putText(eredmeny_kep, szoveg, (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 255), 2)
+
+    cv2.imwrite(mentes_utvonal, eredmeny_kep)
+    return img, tiszta_level_maszk, szazalek
+
+
+def kezi_ellenorzes(img, level_maszk, auto_szazalek):
+    pontok = []
+    rajzol = False
+    masolat = img.copy()
+
+    def eger_esemeny(event, x, y, flags, param):
+        nonlocal rajzol, pontok, masolat
+        if event == cv2.EVENT_LBUTTONDOWN:
+            rajzol = True
+            pontok = [(x, y)]
+        elif event == cv2.EVENT_MOUSEMOVE and rajzol:
+            pontok.append((x, y))
+            cv2.line(masolat, pontok[-2], pontok[-1], (255, 0, 0), 2)
+        elif event == cv2.EVENT_LBUTTONUP:
+            rajzol = False
+            if len(pontok) > 2:
+                cv2.line(masolat, pontok[-1], pontok[0], (255, 0, 0), 2)
+
+    ablak_nev = "Kezi ellenorzes (rajzold korbe a serulest, majd nyomj SPACE-t!)"
+    cv2.namedWindow(ablak_nev)
+    cv2.setMouseCallback(ablak_nev, eger_esemeny)
+
+    while True:
+        cv2.imshow(ablak_nev, masolat)
+        gomb = cv2.waitKey(1) & 0xFF
+        if gomb == 32: 
+            break
+        elif gomb == ord('r'):  
+            masolat = img.copy()
+            pontok = []
+
+    cv2.destroyAllWindows()
+
+    if len(pontok) > 2:
+        kezi_maszk = np.zeros_like(level_maszk)
+        cv2.fillPoly(kezi_maszk, [np.array(pontok, dtype=np.int32)], 255)
+        kezi_maszk = cv2.bitwise_and(kezi_maszk, level_maszk)
+
+        osszes_px = cv2.countNonZero(level_maszk)
+        kezi_serult_px = cv2.countNonZero(kezi_maszk)
+        kezi_szazalek = (kezi_serult_px / osszes_px) * 100.0
+
+        print(f" -> Automatikus meres: {auto_szazalek:.2f}%")
+        print(f" -> Kezi korberajzolas: {kezi_szazalek:.2f}%")
+        print(f" -> Elteres: {abs(auto_szazalek - kezi_szazalek):.2f} szazalekpont\n")
+
+
+if __name__ == "__main__":
+    if not os.path.exists(EREDMENY_MAPPA):
+        os.makedirs(EREDMENY_MAPPA)
+
+    if not os.path.exists(KEPEK_MAPPA):
+        os.makedirs(KEPEK_MAPPA)
+        print(f"Hozd letre a '{KEPEK_MAPPA}' mappat es tegyel bele nehany level fotot!")
+        exit()
+
+    fajlok = [f for f in os.listdir(KEPEK_MAPPA) if f.lower().endswith(('.jpg', '.jpeg', '.png'))]
+
+    for i, fajl in enumerate(fajlok):
+        bemenet = os.path.join(KEPEK_MAPPA, fajl)
+        kimenet = os.path.join(EREDMENY_MAPPA, "eredmeny_" + fajl)
+
+        eredmeny = kep_feldolgozasa(bemenet, kimenet)
+        if eredmeny:
+            img, l_maszk, szazalek = eredmeny
+            print(f"[{fajl}] Serult terulet: {szazalek:.2f}%")
+
+
+            if i < 3:
+                kezi_ellenorzes(img, l_maszk, szazalek)
